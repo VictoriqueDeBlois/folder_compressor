@@ -1,233 +1,289 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-文件夹压缩打包脚本
+目录批量7z压缩打包脚本
 功能：
-1. 压缩目录下的每个文件夹
-2. 复制压缩包到指定位置
-3. 删除本地压缩包
+1. 压缩指定目录下的每个文件夹
+2. 复制压缩包到目标位置
+3. 删除临时压缩包
 4. 显示进度条
 5. 支持断点续传
 """
 
-import os
-import shutil
-import zipfile
-import json
 import argparse
+import logging
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+
 from tqdm import tqdm
-import time
 
 
 class FolderCompressor:
-    def __init__(self, source_dir, dest_dir, progress_file="compression_progress.json"):
+    def __init__(self, source_dir, target_dir, temp_dir=None, log_level=logging.INFO):
         """
         初始化压缩器
-        
+
         Args:
             source_dir: 源目录路径
-            dest_dir: 目标目录路径
-            progress_file: 进度记录文件
+            target_dir: 目标目录路径
+            temp_dir: 临时目录路径（可选，默认使用源目录）
+            log_level: 日志级别
         """
+        # 设置日志
+        self._setup_logging(log_level)
+
         self.source_dir = Path(source_dir).resolve()
-        self.dest_dir = Path(dest_dir).resolve()
-        self.progress_file = progress_file
-        self.completed_folders = set()
+        self.target_dir = Path(target_dir).resolve()
+        self.temp_dir = Path(temp_dir).resolve() if temp_dir else self.source_dir
 
-        # 确保目标目录存在
-        self.dest_dir.mkdir(parents=True, exist_ok=True)
+        # 创建目录
+        self.target_dir.mkdir(parents=True, exist_ok=True)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
 
-        # 加载进度
-        self.load_progress()
+        # 检查7z命令是否可用
+        self.check_7z_available()
 
-    def load_progress(self):
-        """加载之前的进度记录"""
-        if os.path.exists(self.progress_file):
-            try:
-                with open(self.progress_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self.completed_folders = set(data.get('completed', []))
-                print(f"已加载进度记录，已完成 {len(self.completed_folders)} 个文件夹")
-            except Exception as e:
-                print(f"加载进度记录失败: {e}")
-                self.completed_folders = set()
+    def _setup_logging(self, log_level):
+        """设置日志系统"""
+        log_format = '%(asctime)s - %(levelname)s - %(message)s'
+        logging.basicConfig(
+            level=log_level,
+            format=log_format,
+            handlers=[
+                logging.FileHandler('compression.log', encoding='utf-8'),
+                # logging.StreamHandler(sys.stdout)
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
 
-    def save_progress(self):
-        """保存当前进度"""
+    def check_7z_available(self):
+        """检查7z命令是否可用"""
         try:
-            with open(self.progress_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'completed': list(self.completed_folders),
-                    'last_update': time.strftime('%Y-%m-%d %H:%M:%S')
-                }, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"保存进度记录失败: {e}")
+            subprocess.run(['7z'], capture_output=True, check=False)
+            self.logger.info("7z命令可用")
+        except FileNotFoundError:
+            self.logger.error("未找到7z命令，请确保已安装7-Zip并添加到PATH环境变量")
+            sys.exit(1)
 
-    def get_folders_to_compress(self):
-        """获取需要压缩的文件夹列表"""
+    def get_folders_to_process(self):
+        """获取需要处理的文件夹列表"""
         folders = []
-        if not self.source_dir.exists():
-            print(f"源目录不存在: {self.source_dir}")
-            return folders
-
         for item in self.source_dir.iterdir():
-            if item.is_dir() and item.name not in self.completed_folders:
+            if item.is_dir():
                 folders.append(item)
+        return sorted(folders)
 
-        return sorted(folders, key=lambda x: x.name)
+    def get_completed_archives(self):
+        """获取已完成的压缩包集合"""
+        completed = set()
+        if self.target_dir.exists():
+            for archive in self.target_dir.glob('*.7z'):
+                completed.add(archive.stem)
+        return completed
 
-    def compress_folder(self, folder_path):
+    def compress_folder(self, folder_path, output_path):
         """
-        压缩单个文件夹
-        
+        使用7z压缩文件夹
+
         Args:
-            folder_path: 文件夹路径
-            
+            folder_path: 要压缩的文件夹路径
+            output_path: 输出的7z文件路径
+
         Returns:
-            str: 压缩包路径，失败返回None
-        """
-        zip_name = f"{folder_path.name}.zip"
-        zip_path = self.source_dir / zip_name
-
-        try:
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                # 递归添加文件夹中的所有文件
-                for root, dirs, files in os.walk(folder_path):
-                    for file in files:
-                        file_path = Path(root) / file
-                        # 计算相对路径，保持文件夹结构
-                        arcname = file_path.relative_to(folder_path)
-                        zipf.write(file_path, arcname)
-
-            return str(zip_path)
-        except Exception as e:
-            print(f"压缩文件夹 {folder_path.name} 失败: {e}")
-            # 如果压缩失败，删除可能创建的不完整zip文件
-            if zip_path.exists():
-                zip_path.unlink()
-            return None
-
-    def copy_and_cleanup(self, zip_path):
-        """
-        复制压缩包到目标位置并删除原文件
-        
-        Args:
-            zip_path: 压缩包路径
-            
-        Returns:
-            bool: 成功返回True，失败返回False
+            bool: 压缩是否成功
         """
         try:
-            zip_file = Path(zip_path)
-            dest_path = self.dest_dir / zip_file.name
+            # 7z压缩命令
+            cmd = [
+                '7z', 'a',
+                '-t7z',           # 使用7z格式
+                '-mx=5',          # 压缩级别（0-9，5是默认值）
+                '-ms=on',         # 开启固实压缩
+                str(output_path),
+                str(folder_path)
+            ]
 
-            # 复制文件
-            shutil.copy2(zip_path, dest_path)
+            self.logger.info(f"开始压缩: {folder_path.name}")
 
-            # 验证复制是否成功
-            if dest_path.exists() and dest_path.stat().st_size == zip_file.stat().st_size:
-                # 删除原压缩包
-                zip_file.unlink()
+            # 执行压缩命令
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding='utf-8'
+            )
+
+            if result.returncode == 0:
+                self.logger.info(f"压缩成功: {folder_path.name}")
                 return True
             else:
-                print(f"复制验证失败: {zip_file.name}")
+                self.logger.error(f"压缩失败: {folder_path.name}")
+                self.logger.error(f"错误信息: {result.stderr}")
                 return False
 
         except Exception as e:
-            print(f"复制或删除文件失败 {zip_path}: {e}")
+            self.logger.error(f"压缩过程出现异常: {folder_path.name}, 错误: {str(e)}")
             return False
 
-    def run(self):
-        """运行压缩打包流程"""
-        folders_to_compress = self.get_folders_to_compress()
+    def copy_and_cleanup(self, temp_archive, target_archive):
+        """
+        复制压缩包到目标位置并删除临时文件
 
-        if not folders_to_compress:
-            print("没有需要压缩的文件夹")
+        Args:
+            temp_archive: 临时压缩包路径
+            target_archive: 目标压缩包路径
+
+        Returns:
+            bool: 操作是否成功
+        """
+        try:
+            # 复制文件
+            shutil.copy2(temp_archive, target_archive)
+            self.logger.info(f"复制成功: {target_archive.name}")
+
+            # 删除临时文件
+            temp_archive.unlink()
+            self.logger.info(f"删除临时文件: {temp_archive.name}")
+
+            return True
+
+        except Exception as e:
+            self.logger.error(f"复制或删除操作失败: {str(e)}")
+            return False
+
+    def process_folders(self):
+        """处理所有文件夹"""
+        # 获取所有需要处理的文件夹
+        folders = self.get_folders_to_process()
+
+        if not folders:
+            self.logger.info("源目录中没有找到文件夹")
             return
 
-        print(f"源目录: {self.source_dir}")
-        print(f"目标目录: {self.dest_dir}")
-        print(f"需要处理的文件夹数量: {len(folders_to_compress)}")
-        print(f"已完成的文件夹数量: {len(self.completed_folders)}")
-        print("-" * 50)
+        # 获取已完成的压缩包
+        completed = self.get_completed_archives()
 
-        # 使用tqdm显示进度条
-        with tqdm(total=len(folders_to_compress), desc="压缩进度") as pbar:
-            for folder in folders_to_compress:
-                pbar.set_description(f"正在处理: {folder.name}")
+        # 过滤出未完成的文件夹
+        remaining_folders = [f for f in folders if f.name not in completed]
 
-                # 1. 压缩文件夹
-                zip_path = self.compress_folder(folder)
-                if not zip_path:
-                    pbar.write(f"❌ 压缩失败: {folder.name}")
-                    continue
+        self.logger.info(f"总文件夹数: {len(folders)}")
+        self.logger.info(f"已完成数: {len(completed)}")
+        self.logger.info(f"剩余处理数: {len(remaining_folders)}")
 
-                # 2. 复制并删除压缩包
-                if self.copy_and_cleanup(zip_path):
-                    self.completed_folders.add(folder.name)
-                    self.save_progress()
-                    pbar.write(f"✅ 完成: {folder.name}")
-                else:
-                    pbar.write(f"❌ 复制失败: {folder.name}")
+        if not remaining_folders:
+            self.logger.info("所有文件夹都已处理完成！")
+            return
+
+        # 使用进度条处理剩余文件夹
+        success_count = 0
+        failed_count = 0
+
+        with tqdm(
+                total=len(remaining_folders),
+                desc="压缩进度"
+        ) as pbar:
+
+            for folder in remaining_folders:
+                pbar.set_description(f"处理: {folder.name}")
+
+                # 定义文件路径
+                temp_archive = self.temp_dir / f"{folder.name}.7z"
+                target_archive = self.target_dir / f"{folder.name}.7z"
+
+                try:
+                    # 压缩文件夹
+                    if self.compress_folder(folder, temp_archive):
+                        # 复制并清理
+                        if self.copy_and_cleanup(temp_archive, target_archive):
+                            success_count += 1
+                            pbar.set_postfix({
+                                "成功": success_count,
+                                "失败": failed_count
+                            })
+                        else:
+                            failed_count += 1
+                            # 如果复制失败，清理临时文件
+                            if temp_archive.exists():
+                                temp_archive.unlink()
+                    else:
+                        failed_count += 1
+                        # 如果压缩失败，清理可能的临时文件
+                        if temp_archive.exists():
+                            temp_archive.unlink()
+
+                except KeyboardInterrupt:
+                    self.logger.info("用户中断操作")
+                    # 清理可能的临时文件
+                    if temp_archive.exists():
+                        temp_archive.unlink()
+                    break
+                except Exception as e:
+                    self.logger.error(f"处理文件夹 {folder.name} 时出现未知错误: {str(e)}")
+                    failed_count += 1
+                    # 清理可能的临时文件
+                    if temp_archive.exists():
+                        temp_archive.unlink()
 
                 pbar.update(1)
 
-        print(f"\n任务完成！总共处理了 {len(self.completed_folders)} 个文件夹")
-
-    def show_status(self):
-        """显示当前状态"""
-        all_folders = [item.name for item in self.source_dir.iterdir() if item.is_dir()]
-        remaining_folders = [name for name in all_folders if name not in self.completed_folders]
-
-        print(f"源目录: {self.source_dir}")
-        print(f"目标目录: {self.dest_dir}")
-        print(f"总文件夹数: {len(all_folders)}")
-        print(f"已完成: {len(self.completed_folders)}")
-        print(f"剩余: {len(remaining_folders)}")
-
-        if remaining_folders:
-            print("\n剩余待处理的文件夹:")
-            for name in sorted(remaining_folders)[:10]:  # 只显示前10个
-                print(f"  - {name}")
-            if len(remaining_folders) > 10:
-                print(f"  ... 还有 {len(remaining_folders) - 10} 个")
-
-    def reset_progress(self):
-        """重置进度记录"""
-        if os.path.exists(self.progress_file):
-            os.remove(self.progress_file)
-            print("进度记录已重置")
-        self.completed_folders = set()
-
+        # 输出最终统计
+        total_completed = len(completed) + success_count
+        self.logger.info(f"处理完成！总计完成: {total_completed}/{len(folders)}")
+        if failed_count > 0:
+            self.logger.warning(f"失败数量: {failed_count}")
 
 def main():
-    parser = argparse.ArgumentParser(description="文件夹压缩打包工具")
-    parser.add_argument("source", help="源目录路径")
-    parser.add_argument("dest", help="目标目录路径")
-    parser.add_argument("--status", action="store_true", help="显示当前状态")
-    parser.add_argument("--reset", action="store_true", help="重置进度记录")
-    parser.add_argument("--progress-file", default="compression_progress.json",
-                        help="进度记录文件路径 (默认: compression_progress.json)")
+    """主函数"""
+    parser = argparse.ArgumentParser(
+        description="批量压缩文件夹并复制到目标位置",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+使用示例:
+  python compress_folders.py /path/to/source /path/to/target
+  python compress_folders.py /path/to/source /path/to/target --temp /path/to/temp
+  python compress_folders.py /path/to/source /path/to/target --verbose
+        """
+    )
+
+    parser.add_argument('source', help='源目录路径')
+    parser.add_argument('target', help='目标目录路径')
+    parser.add_argument('--temp', help='临时目录路径（可选）')
+    parser.add_argument('--verbose', '-v', action='store_true', help='显示详细日志')
 
     args = parser.parse_args()
 
-    compressor = FolderCompressor(args.source, args.dest, args.progress_file)
+    # 设置日志级别
+    log_level = logging.DEBUG if args.verbose else logging.INFO
 
-    if args.reset:
-        compressor.reset_progress()
-        return
+    # 验证路径
+    source_path = Path(args.source)
+    if not source_path.exists():
+        print(f"错误: 源目录不存在: {args.source}")
+        sys.exit(1)
 
-    if args.status:
-        compressor.show_status()
-        return
+    if not source_path.is_dir():
+        print(f"错误: 源路径不是目录: {args.source}")
+        sys.exit(1)
 
+    # 创建压缩器并执行
     try:
-        compressor.run()
-    except KeyboardInterrupt:
-        print("\n\n用户中断，进度已保存")
-        print("可以稍后重新运行脚本继续处理")
+        compressor = FolderCompressor(
+            source_dir=args.source,
+            target_dir=args.target,
+            temp_dir=args.temp,
+            log_level=log_level
+        )
 
+        compressor.process_folders()
+
+    except KeyboardInterrupt:
+        print("\n用户中断操作")
+        sys.exit(0)
+    except Exception as e:
+        print(f"程序执行出错: {str(e)}")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
